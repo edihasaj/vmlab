@@ -43,3 +43,14 @@ Windows UI Automation providers can be incomplete or blocking, especially
 inside WebView2. `click-text` uses an exact Name or AutomationId match and UIA
 actions have a short failure bound. Use `click-at` for browser, Electron, and
 other WebView surfaces.
+
+## Coordinates and DPI scaling
+
+Every GUI and screenshot payload declares per-monitor-v2 DPI awareness
+(`SetThreadDpiAwarenessContext(-4)`) before it loads UI Automation or measures
+the screen. Screenshots and `click-at` therefore share one coordinate space:
+physical display pixels, measured from the top-left of the primary display.
+On a 200% display the screenshot is the full physical size (for example
+2776x1632), and `click-at x y` taken from that image lands on the same pixel.
+Without the declaration Windows can virtualize screen and cursor metrics,
+cropping the capture to the top-left quadrant and misplacing coordinate clicks.

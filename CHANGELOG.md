@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Windows GUI input and SSH screenshots now use physical pixels at high DPI,
+  preventing cropped captures and misplaced coordinate clicks.
+- Parallels interactive GUI calls use separate tasks and staging files, clean
+  up after completion or failure, and report scheduler startup errors directly.
+
 ## [0.4.0] - 2026-08-10
 
 ### Added

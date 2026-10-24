@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/edihasaj/vmlab/internal/target"
@@ -501,16 +502,53 @@ func (p *parallelsGuestTransport) GUI(ctx context.Context, t target.Target, a GU
 	return nil
 }
 
-// Guest-side files the interactive GUI runner uses. Fixed paths under the
+// Guest-side files the interactive GUI runner uses live under the
 // world-writable Public profile so both Session 0 (bootstrap) and Session 1
-// (the scheduled task) can reach them.
+// (the scheduled task) can reach them. Every call gets its own file set and
+// scheduled-task name, so overlapping GUI commands cannot overwrite each
+// other's payload, output, or completion marker.
 const (
-	iguiScript = `C:\Users\Public\vmlab-gui.ps1`
-	iguiTask   = `C:\Users\Public\vmlab-gui-task.cmd`
-	iguiOut    = `C:\Users\Public\vmlab-gui-out.txt`
-	iguiDone   = `C:\Users\Public\vmlab-gui-done.txt`
-	iguiName   = "vmlabGui"
+	iguiDir        = `C:\Users\Public\`
+	iguiFilePrefix = "vmlab-gui-"
+	iguiNamePrefix = "vmlabGui-"
+	// iguiCleanupTimeout bounds the best-effort guest cleanup that runs after
+	// every call, including when the caller's context was already cancelled.
+	iguiCleanupTimeout = 20 * time.Second
 )
+
+var iguiSeq atomic.Uint64
+
+// iguiRun holds the unique guest paths and task name for one interactive call.
+type iguiRun struct {
+	script, task, out, done, name string
+}
+
+func newIguiRun() iguiRun {
+	suffix := fmt.Sprintf("%d-%d-%d", os.Getpid(), time.Now().UnixNano(), iguiSeq.Add(1))
+	base := iguiDir + iguiFilePrefix + suffix
+	return iguiRun{
+		script: base + ".ps1",
+		task:   base + ".cmd",
+		out:    base + ".out",
+		done:   base + ".done",
+		name:   iguiNamePrefix + suffix,
+	}
+}
+
+// cleanupScript ends and deletes the scheduled task and removes every file
+// this call may have staged (including writeGuestFile's temp files).
+func (r iguiRun) cleanupScript() string {
+	files := []string{r.script, r.script + ".vmlabgui", r.task, r.task + ".vmlabgui", r.out, r.done}
+	quoted := make([]string, len(files))
+	for i, f := range files {
+		quoted[i] = psSingleQuote(f)
+	}
+	return "$ErrorActionPreference='SilentlyContinue'\r\n" +
+		"schtasks /end /tn " + psSingleQuote(r.name) + " 2>$null | Out-Null\r\n" +
+		"schtasks /delete /tn " + psSingleQuote(r.name) + " /f 2>$null | Out-Null\r\n" +
+		"Remove-Item -LiteralPath " + strings.Join(quoted, ",") + " -ErrorAction SilentlyContinue\r\n" +
+		"exit 0\r\n"
+}
 
 // runInteractiveGUI executes a winuiScript payload in the guest's interactive
 // user session (Session 1) via a one-shot scheduled task, then polls for the
@@ -518,15 +556,24 @@ const (
 // to stdout. It uses only `prlctl exec` (Session 0) round-trips — no SSH or
 // shared folder needed.
 func (p *parallelsGuestTransport) runInteractiveGUI(ctx context.Context, t target.Target, a GUIAction, payload string, stdout io.Writer) error {
+	run := newIguiRun()
+	// Registered before anything is staged so every exit path (staging
+	// failure, launch failure, timeout, cancellation, success) cleans up.
+	defer func() {
+		cctx, cancel := context.WithTimeout(context.Background(), iguiCleanupTimeout)
+		defer cancel()
+		_, _ = p.runGuestPS(cctx, t, run.cleanupScript(), io.Discard)
+	}()
+
 	// Wrapper (runs in Session 1): run the payload, redirect ALL its streams
 	// to the out file, and always drop a done marker so the poller unblocks.
 	wrapper := "$ErrorActionPreference='Stop'\r\n" +
 		"try {\r\n" +
-		"  & {\r\n" + payload + "\r\n  } *> '" + iguiOut + "'\r\n" +
-		"  'OK' | Set-Content -LiteralPath '" + iguiDone + "' -Encoding ascii\r\n" +
+		"  & {\r\n" + payload + "\r\n  } *> " + psSingleQuote(run.out) + "\r\n" +
+		"  'OK' | Set-Content -LiteralPath " + psSingleQuote(run.done) + " -Encoding ascii\r\n" +
 		"} catch {\r\n" +
-		"  \"ERR: $_\" | Out-File -FilePath '" + iguiOut + "' -Encoding utf8\r\n" +
-		"  'ERR' | Set-Content -LiteralPath '" + iguiDone + "' -Encoding ascii\r\n" +
+		"  \"ERR: $_\" | Out-File -FilePath " + psSingleQuote(run.out) + " -Encoding utf8\r\n" +
+		"  'ERR' | Set-Content -LiteralPath " + psSingleQuote(run.done) + " -Encoding ascii\r\n" +
 		"}\r\n"
 
 	// The task .cmd: create + fire the interactive one-shot. Kept in a file
@@ -537,26 +584,32 @@ func (p *parallelsGuestTransport) runInteractiveGUI(ctx context.Context, t targe
 	// would otherwise land on the console instead of (e.g.) the Teams
 	// compose box. A Task Scheduler process started hidden leaves the prior
 	// foreground window focused.
-	taskCmd := `schtasks /create /tn ` + iguiName +
-		` /tr "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File ` + iguiScript + `"` +
-		` /sc once /st 23:59 /ru INTERACTIVE /it /f` + "\r\n" +
-		`schtasks /run /tn ` + iguiName + "\r\n"
+	// Check each exit code on its own line so cmd expands ERRORLEVEL after
+	// schtasks returns and preserves the native failure for the caller.
+	taskCmd := `schtasks /create /tn ` + run.name +
+		` /tr "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File ` + run.script + `"` +
+		` /sc once /st 23:59 /ru INTERACTIVE /it /f` + "\r\nif errorlevel 1 exit /b %errorlevel%\r\n" +
+		`schtasks /run /tn ` + run.name + "\r\nif errorlevel 1 exit /b %errorlevel%\r\n"
 
 	// Ship both files in via chunked base64 writes. A single giant
 	// -EncodedCommand carrying the whole payload trips prlctl exec's
 	// argument-size ceiling (silent no-op), so we stay well under it — same
 	// constraint `vmlab cp` documents.
-	if err := p.writeGuestFile(ctx, t, iguiScript, []byte(wrapper)); err != nil {
+	if err := p.writeGuestFile(ctx, t, run.script, []byte(wrapper)); err != nil {
 		return fmt.Errorf("parallels-guest gui %s: write guest script: %w", a.Kind, err)
 	}
-	if err := p.writeGuestFile(ctx, t, iguiTask, []byte(taskCmd)); err != nil {
+	if err := p.writeGuestFile(ctx, t, run.task, []byte(taskCmd)); err != nil {
 		return fmt.Errorf("parallels-guest gui %s: write guest task: %w", a.Kind, err)
 	}
 
-	// Bootstrap (Session 0): clear stale markers, fire the interactive task.
-	bootstrap := "$ErrorActionPreference='Stop'\r\n" +
-		"Remove-Item -LiteralPath '" + iguiOut + "','" + iguiDone + "' -ErrorAction SilentlyContinue\r\n" +
-		"cmd /c '" + iguiTask + "'\r\n"
+	// Bootstrap (Session 0): clear stale markers, fire the interactive task,
+	// and fail loudly (with schtasks' own output) if create or run failed.
+	// ErrorActionPreference stays Continue so schtasks' stderr is captured
+	// by 2>&1 rather than raised as a terminating NativeCommandError.
+	bootstrap := "$ErrorActionPreference='Continue'\r\n" +
+		"Remove-Item -LiteralPath " + psSingleQuote(run.out) + "," + psSingleQuote(run.done) + " -ErrorAction SilentlyContinue\r\n" +
+		"$o = cmd /c " + psSingleQuote(run.task) + " 2>&1 | Out-String\r\n" +
+		"if ($LASTEXITCODE -ne 0) { [Console]::Error.WriteLine($o.Trim()); exit $LASTEXITCODE }\r\n"
 
 	if _, err := p.runGuestPS(ctx, t, bootstrap, io.Discard); err != nil {
 		return fmt.Errorf("parallels-guest gui %s: launch interactive task: %w", a.Kind, err)
@@ -581,7 +634,7 @@ func (p *parallelsGuestTransport) runInteractiveGUI(ctx context.Context, t targe
 		case <-poll.C:
 			var buf strings.Builder
 			if _, err := p.runGuestPS(ctx, t,
-				"if (Test-Path -LiteralPath '"+iguiDone+"') { Get-Content -LiteralPath '"+iguiDone+"' -Raw }", &buf); err != nil {
+				"if (Test-Path -LiteralPath "+psSingleQuote(run.done)+") { Get-Content -LiteralPath "+psSingleQuote(run.done)+" -Raw }", &buf); err != nil {
 				return fmt.Errorf("parallels-guest gui %s: poll: %w", a.Kind, err)
 			}
 			status = strings.TrimSpace(buf.String())
@@ -591,7 +644,7 @@ func (p *parallelsGuestTransport) runInteractiveGUI(ctx context.Context, t targe
 	// Stream captured output (observe/tree emit JSON/text here) to stdout.
 	var out strings.Builder
 	if _, err := p.runGuestPS(ctx, t,
-		"if (Test-Path -LiteralPath '"+iguiOut+"') { Get-Content -LiteralPath '"+iguiOut+"' -Raw }", &out); err != nil {
+		"if (Test-Path -LiteralPath "+psSingleQuote(run.out)+") { Get-Content -LiteralPath "+psSingleQuote(run.out)+" -Raw }", &out); err != nil {
 		return fmt.Errorf("parallels-guest gui %s: read output: %w", a.Kind, err)
 	}
 	if strings.HasPrefix(status, "ERR") {
@@ -669,7 +722,9 @@ func (p *parallelsGuestTransport) runGuestPS(ctx context.Context, t target.Targe
 // Each kind is a self-contained script (no shared helpers needed) so the
 // EncodedCommand round-trips cleanly.
 func winuiScript(a GUIAction) (string, error) {
-	const prelude = `$ErrorActionPreference = 'Stop'
+	// DPI awareness must be declared before UIAutomation / Forms measure
+	// anything, so click-at and screenshots share physical-pixel coordinates.
+	prelude := winDpiAwarenessScript() + `$ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 Add-Type -AssemblyName System.Windows.Forms,System.Drawing
 function Find-ByText([string]$needle) {

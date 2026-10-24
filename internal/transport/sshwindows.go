@@ -271,17 +271,11 @@ func (s *sshWindowsTransport) Shell(ctx context.Context, t target.Target) error 
 	return shellInteractive(ctx, "ssh", args)
 }
 
-func (s *sshWindowsTransport) Screenshot(ctx context.Context, t target.Target, path string) error {
-	// Try a PowerShell-based screen grab: the System.Windows.Forms +
-	// System.Drawing route works without any extra packages on stock Windows
-	// 10/11 desktops with a primary display. Headless Server Core / SSH-only
-	// hosts (no graphics stack loaded) will fail here — that's expected; for
-	// those, drive a UI tool over RDP/VNC instead.
-	if path == "" {
-		return fmt.Errorf("ssh-windows: screenshot needs a destination path")
-	}
-	remotePath := fmt.Sprintf(`C:\Users\Public\vmlab-shot-%d.png`, time.Now().UnixNano())
-	script := strings.Join([]string{
+// winScreenshotScript returns the PowerShell payload that grabs the primary
+// screen to remotePath as a PNG. The DPI prelude runs first so Bounds reports
+// physical pixels (full 2776x1632 at 200%, not the virtualized quadrant).
+func winScreenshotScript(remotePath string) string {
+	return winDpiAwarenessScript() + strings.Join([]string{
 		"Add-Type -AssemblyName System.Windows.Forms;",
 		"Add-Type -AssemblyName System.Drawing;",
 		"$b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds;",
@@ -292,6 +286,19 @@ func (s *sshWindowsTransport) Screenshot(ctx context.Context, t target.Target, p
 		"$bmp.Save($out, [System.Drawing.Imaging.ImageFormat]::Png);",
 		"$g.Dispose(); $bmp.Dispose();",
 	}, " ")
+}
+
+func (s *sshWindowsTransport) Screenshot(ctx context.Context, t target.Target, path string) error {
+	// Try a PowerShell-based screen grab: the System.Windows.Forms +
+	// System.Drawing route works without any extra packages on stock Windows
+	// 10/11 desktops with a primary display. Headless Server Core / SSH-only
+	// hosts (no graphics stack loaded) will fail here — that's expected; for
+	// those, drive a UI tool over RDP/VNC instead.
+	if path == "" {
+		return fmt.Errorf("ssh-windows: screenshot needs a destination path")
+	}
+	remotePath := fmt.Sprintf(`C:\Users\Public\vmlab-shot-%d.png`, time.Now().UnixNano())
+	script := winScreenshotScript(remotePath)
 	if strings.EqualFold(t.SettingString("ssh", "guiSession"), "interactive") {
 		if err := s.runInteractiveGUI(ctx, t, GUIAction{Kind: "screenshot"}, script, io.Discard); err != nil {
 			return err

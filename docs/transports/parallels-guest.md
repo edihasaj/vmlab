@@ -53,12 +53,23 @@ one-shot scheduled task (`schtasks /ru INTERACTIVE /it`) in the logged-in
 user's session, where input and windows are real. Set it on any target whose
 desktop you intend to drive or screenshot.
 
+Each interactive call stages its own files under `C:\Users\Public\`
+(`vmlab-gui-<pid>-<nanos>-<seq>.ps1/.cmd/.out/.done`) and registers its own
+task, `vmlabGui-<pid>-<nanos>-<seq>`, so overlapping `vmlab gui` commands never
+share a payload, output file, or completion marker. A failing `schtasks
+/create` or `/run` is reported immediately with schtasks' own output and exit
+code instead of waiting out the poll timeout. After every call (success,
+failure, timeout, or cancellation) vmlab ends and deletes the task and removes
+the staged files, with a bounded 20-second cleanup that runs even if the caller
+was cancelled. A host crash mid-call can still leave one `vmlab-gui-*` file set
+and task behind; both are safe to delete by hand.
+
 ## GUI kinds
 
 | Kind | Notes |
 |---|---|
 | `click` | by UIA AutomationId or Name (`--selector`) |
-| `click-text` | substring Name match (`--text`) |
+| `click-text` | exact Name or AutomationId match (`--text`); use `click-at` when a browser provider stalls |
 | `click-at` | raw `--x`/`--y`; needed for WebView2 surfaces |
 | `type` | SendKeys, falls back to UIA ValuePattern |
 | `hotkey` | chord via `--text`, e.g. `ctrl+shift+t` |
