@@ -19,6 +19,16 @@ See [`docs/architecture.md`](docs/architecture.md) for the design and
 [`docs/providers.md`](docs/providers.md) for the lifecycle layer that scales
 Parallels and cloud instances up and down.
 
+## Set up with your AI agent
+
+Prefer an AI agent to do the install? Paste this into your AI agent:
+
+```text
+Set me up on vmlab: https://raw.githubusercontent.com/edihasaj/vmlab/main/agent-ready.md
+```
+
+Full agent instructions: [agent-ready.md](https://raw.githubusercontent.com/edihasaj/vmlab/main/agent-ready.md)
+
 ## Install
 
 Homebrew tap (macOS/Linux):
